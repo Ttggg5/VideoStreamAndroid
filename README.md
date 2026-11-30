@@ -93,7 +93,14 @@ with a built-in screen to open another device's stream.
   `/browse`/`/watch` page keeps a WebSocket open to `/remote/ws`, which
   pushes the current state the instant it connects and again on every
   later change (a `/remote/state` HTTP endpoint still exists as a
-  non-realtime fallback) — no polling interval to wait out — and the
+  non-realtime fallback) — no polling interval to wait out. The server
+  pings every socket every 2s (and the native viewer pings too): NanoHTTPD
+  closes a connection it hasn't read from within its 5s socket timeout,
+  so without that keep-alive viewers were silently dropped every few
+  seconds and commands sent during the reconnect gap arrived 1–2s late.
+  Sockets use `TCP_NODELAY`, and the native viewer holds a low-latency
+  Wi-Fi lock while following (so a paused TV's radio doesn't doze) and
+  seeks to the nearest keyframe for snappy skips. And the
   moment anything's ever been picked there, hands off entirely to a bare,
   full-screen player with **no controls of its own** — it just shows
   whatever `/remote` is currently playing and follows play/pause/seek/

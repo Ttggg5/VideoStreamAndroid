@@ -5,6 +5,14 @@ import android.content.res.AssetManager
 import android.net.Uri
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -381,6 +389,49 @@ class MediaHttpServerTest {
         assertTrue("the vibrate flag should reach the page", body.contains("var vibrateOnControl = true;"))
         assertTrue("the control buttons should buzz", body.contains("buzz()"))
         assertTrue("buzz should use the Web Vibration API", body.contains("navigator.vibrate"))
+    }
+
+    /**
+     * Regression test for the 1–2s remote-control lag on Android TV: the server closes any
+     * WebSocket it hasn't read from for its socket timeout (5s here, as in StreamingService), and
+     * it only ever *writes* to viewers — so a viewer that doesn't ping often enough was dropped
+     * every ~5s and commands pushed during the reconnect gap arrived late. The server's own
+     * keepalive pings must keep even a client that never pings connected, with commands still
+     * arriving immediately.
+     */
+    @Test
+    fun `remote websocket stays connected past the socket timeout and pushes commands instantly`() {
+        val entries = listOf(VideoEntry(id = 1, name = "only.mp4", folderPath = "", uri = fakeUri()))
+        val httpServer = startServer(entries, isFolderMode = true)
+        val messages = AtomicInteger(0)
+        val closes = AtomicInteger(0)
+        val selected = CountDownLatch(1)
+        val client = OkHttpClient.Builder().build() // no client-side pings at all
+        val ws = client.newWebSocket(
+            Request.Builder().url("ws://127.0.0.1:${httpServer.listeningPort}/remote/ws").build(),
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    messages.incrementAndGet()
+                    if (text.contains("\"videoId\":1")) selected.countDown()
+                }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { closes.incrementAndGet() }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { closes.incrementAndGet() }
+            }
+        )
+        try {
+            Thread.sleep(7_000) // longer than the 5s socket read timeout
+            assertEquals("the connection must not have been dropped while idle", 0, closes.get())
+
+            val sentAt = System.nanoTime()
+            post(httpServer, "/remote/select?id=1")
+            assertTrue("the pick should be pushed over the still-open socket", selected.await(2, TimeUnit.SECONDS))
+            val elapsedMs = (System.nanoTime() - sentAt) / 1_000_000
+            assertTrue("command took ${elapsedMs}ms to arrive", elapsedMs < 500)
+            assertEquals(0, closes.get())
+        } finally {
+            ws.close(1000, null)
+            client.dispatcher.executorService.shutdown()
+        }
     }
 
     @Test

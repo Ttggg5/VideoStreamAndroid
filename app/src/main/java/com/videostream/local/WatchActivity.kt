@@ -38,6 +38,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
 import com.google.android.material.color.MaterialColors
@@ -121,6 +122,10 @@ class WatchActivity : BaseActivity() {
      *  window doesn't apply a play/pause/seek command to whatever the player still has loaded
      *  from before the switch. */
     private var remoteFollowLoading = false
+    /** The newest remote state that arrived while [remoteFollowLoading] — applied as soon as the
+     *  video is ready, so a play/pause/seek tapped during that window isn't silently dropped
+     *  (it used to wait for the *next* command to be picked up). */
+    private var pendingRemoteState: RemoteState? = null
     private var lastPlayRevision = -1L
     private var lastSeekRevision = -1L
     private var remoteStateSocket: RemoteStateSocket? = null
@@ -632,6 +637,8 @@ class WatchActivity : BaseActivity() {
         val hasPlaylist = videos.size > 1
         player.pauseAtEndOfMediaItems = !autoplayEnabled
         player.shuffleModeEnabled = hasPlaylist && shuffleEnabled
+        // Self-controlled playback seeks exactly (remote-follow switches to keyframe seeks).
+        player.setSeekParameters(SeekParameters.DEFAULT)
         player.setMediaItems(videos.map { toMediaItem(url, it) }, startIndex, 0L)
         player.prepare()
         player.playWhenReady = true
@@ -659,8 +666,8 @@ class WatchActivity : BaseActivity() {
                 .setBufferDurationsMs(
                     /* minBufferMs= */ 15_000,
                     /* maxBufferMs= */ 30_000,
-                    /* bufferForPlaybackMs= */ 500,
-                    /* bufferForPlaybackAfterRebufferMs= */ 1_000
+                    /* bufferForPlaybackMs= */ 250,
+                    /* bufferForPlaybackAfterRebufferMs= */ 500
                 )
                 .build()
             // Drives media3's built-in rewind/fast-forward buttons off the same Settings > Skip
@@ -768,6 +775,7 @@ class WatchActivity : BaseActivity() {
         followingRemote = false
         remoteFollowVideoId = null
         remoteFollowLoading = false
+        pendingRemoteState = null
         lastPlayRevision = -1L
         lastSeekRevision = -1L
     }
@@ -775,7 +783,7 @@ class WatchActivity : BaseActivity() {
     private fun startRemoteStateSocket() {
         val url = baseUrl ?: return
         remoteStateSocket?.stop()
-        remoteStateSocket = RemoteStateSocket(url, mainHandler) { state ->
+        remoteStateSocket = RemoteStateSocket(this, url, mainHandler) { state ->
             if (baseUrl == url) applyRemoteState(state)
         }.also { it.start() }
     }
@@ -790,7 +798,10 @@ class WatchActivity : BaseActivity() {
                 enterRemoteFollow(state.videoId, state.playing, state.positionSeconds)
                 return
             }
-            if (remoteFollowLoading) return
+            if (remoteFollowLoading) {
+                pendingRemoteState = state
+                return
+            }
             if (state.playRevision != lastPlayRevision) {
                 lastPlayRevision = state.playRevision
                 if (state.playing) exoPlayer?.play() else exoPlayer?.pause()
@@ -835,6 +846,10 @@ class WatchActivity : BaseActivity() {
                 }
                 player.pauseAtEndOfMediaItems = false
                 player.shuffleModeEnabled = false
+                // Remote seeks land on the nearest keyframe: no decoding forward from the
+                // previous keyframe to an exact frame, which is what made skips feel slow on
+                // low-power TV hardware. Exact seeks come back in normal (local) playback.
+                player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                 player.setMediaItem(item)
                 if (positionSeconds > 0) player.seekTo((positionSeconds * 1000).toLong())
                 player.prepare()
@@ -842,6 +857,11 @@ class WatchActivity : BaseActivity() {
                 binding.playerTitle.text = video?.name ?: ""
                 applyControllerVisible(false)
                 showPlayer()
+                // Anything the host tapped while this was loading.
+                pendingRemoteState?.let {
+                    pendingRemoteState = null
+                    applyRemoteState(it)
+                }
             }
         }.start()
     }

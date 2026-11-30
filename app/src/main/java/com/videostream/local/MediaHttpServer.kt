@@ -9,13 +9,22 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.FileInputStream
 import java.io.IOException
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /** Read-ahead size for [MediaHttpServer.serveVideo]'s BufferedInputStream — see its comment. */
 private const val VIDEO_STREAM_BUFFER_SIZE = 256 * 1024
+
+/** How often [MediaHttpServer] pings each `/remote/ws` socket; must stay well under the socket
+ *  read timeout the server is started with (5s in StreamingService). */
+private const val WS_KEEPALIVE_MS = 2_000L
+private val KEEPALIVE_PAYLOAD = ByteArray(0)
 
 /**
  * Serves one or more existing video files over HTTP with byte-range support, so a
@@ -75,6 +84,41 @@ class MediaHttpServer(
     /** Every currently-open `/remote/ws` connection, pushed the current remote state on every
      *  change instead of making each viewer poll `/remote/state` on a timer. */
     private val remoteSockets = CopyOnWriteArraySet<RemoteWebSocket>()
+
+    /**
+     * Pings every open `/remote/ws` socket every [WS_KEEPALIVE_MS]. NanoHTTPD gives each
+     * connection a socket read timeout (the `timeout` passed to [start]) and closes a WebSocket
+     * it hasn't *read* anything from for that long — but this server only ever writes to viewers,
+     * so without traffic coming back every connection was torn down every few seconds, and any
+     * play/pause/seek pushed during the reconnect gap reached the TV a second or more late.
+     * Each ping makes the client send a pong back, which resets that timeout. Covers browser
+     * viewers too (browsers answer pings automatically), not only the native app.
+     */
+    private val keepAlive = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "remote-ws-keepalive").apply { isDaemon = true }
+    }
+
+    init {
+        // Remote commands are tiny frames that must go out the instant they're written; with
+        // Nagle's algorithm on, one could wait for the previous frame's (delayed) ACK first.
+        setServerSocketFactory {
+            object : ServerSocket() {
+                override fun accept(): Socket = super.accept().apply { tcpNoDelay = true }
+            }
+        }
+    }
+
+    override fun start(timeout: Int, daemon: Boolean) {
+        super.start(timeout, daemon)
+        keepAlive.scheduleWithFixedDelay({
+            for (socket in remoteSockets) socket.tryPing()
+        }, WS_KEEPALIVE_MS, WS_KEEPALIVE_MS, TimeUnit.MILLISECONDS)
+    }
+
+    override fun stop() {
+        keepAlive.shutdownNow()
+        super.stop()
+    }
 
     /**
      * The current `/remote` pick and playback state. [revision] increments on every select so
@@ -284,6 +328,14 @@ class MediaHttpServer(
         } catch (e: IOException) {
             remoteSockets.remove(this)
             false
+        }
+
+        fun tryPing() {
+            try {
+                ping(KEEPALIVE_PAYLOAD)
+            } catch (e: IOException) {
+                remoteSockets.remove(this)
+            }
         }
     }
 
@@ -640,7 +692,7 @@ class MediaHttpServer(
                   ws.onmessage = function (e) {
                     try { applyState(JSON.parse(e.data)); } catch (err) {}
                   };
-                  ws.onclose = function () { setTimeout(connect, 1000); };
+                  ws.onclose = function () { setTimeout(connect, 300); };
                   ws.onerror = function () { ws.close(); };
                 }
                 connect();
@@ -750,7 +802,7 @@ class MediaHttpServer(
                     ws.onmessage = function (e) {
                       try { applyState(JSON.parse(e.data)); } catch (err) {}
                     };
-                    ws.onclose = function () { setTimeout(connect, 1000); };
+                    ws.onclose = function () { setTimeout(connect, 300); };
                     ws.onerror = function () { ws.close(); };
                   }
                   connect();
@@ -1159,7 +1211,7 @@ class MediaHttpServer(
                   ws.onmessage = function (e) {
                     try { applyState(JSON.parse(e.data)); } catch (err) {}
                   };
-                  ws.onclose = function () { setTimeout(connect, 1000); };
+                  ws.onclose = function () { setTimeout(connect, 300); };
                   ws.onerror = function () { ws.close(); };
                 }
                 connect();
@@ -1772,7 +1824,7 @@ class MediaHttpServer(
                   ws.onmessage = function (e) {
                     try { applyState(JSON.parse(e.data)); } catch (err) {}
                   };
-                  ws.onclose = function () { setTimeout(connectWs, 1000); };
+                  ws.onclose = function () { setTimeout(connectWs, 300); };
                   ws.onerror = function () { ws.close(); };
                 }
                 connectWs();
